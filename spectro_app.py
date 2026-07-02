@@ -128,9 +128,10 @@ def sg_smooth(y: np.ndarray, window: int = 51, polyorder: int = 3) -> np.ndarray
 
 
 def transmittance(int_df: pd.DataFrame) -> np.ndarray:
-    denom = (int_df["ref"] - int_df["dark"]).to_numpy()
+    denom = np.array((int_df["ref"] - int_df["dark"]).to_numpy(), dtype=float, copy=True)
     denom[denom == 0] = np.nan
-    return (int_df["sample"] - int_df["dark"]).to_numpy() / denom
+    numer = np.array((int_df["sample"] - int_df["dark"]).to_numpy(), dtype=float, copy=True)
+    return numer / denom
 
 
 def validity_mask(int_df, min_counts_above_dark=150.0, sat_frac=0.98) -> np.ndarray:
@@ -203,6 +204,94 @@ def normalize_anchor(wl, A, anchor=700.0) -> np.ndarray:
     return np.asarray(A, float) / a0
 
 
+def local_exponent(wl, A, win_nm=60.0, stride=10):
+    """
+    Rolling wavelength exponent: fit log-log slope in a sliding window so you can
+    see WHERE the spectrum is a clean power law (stable n, high R^2) versus where
+    it isn't (the blue Mie hump / noise). Returns a DataFrame.
+    """
+    wl = np.asarray(wl, float)
+    A = np.asarray(A, float)
+    n = len(wl)
+    if n < 10:
+        return pd.DataFrame(columns=["wavelength_nm", "n_local", "r2_local", "npts"])
+    dwl = np.median(np.diff(wl))
+    half = max(3, int((win_nm / 2) / max(dwl, 1e-9)))
+    rows = []
+    for c in range(half, n - half, max(1, int(stride))):
+        sl = slice(c - half, c + half + 1)
+        w, a = wl[sl], A[sl]
+        m = np.isfinite(a) & (a > 0)
+        if m.sum() < 5:
+            rows.append((wl[c], np.nan, np.nan, int(m.sum())))
+            continue
+        lx, ly = np.log10(w[m]), np.log10(a[m])
+        s, b = np.polyfit(lx, ly, 1)
+        fit = s * lx + b
+        ss_res = np.sum((ly - fit) ** 2)
+        ss_tot = np.sum((ly - ly.mean()) ** 2)
+        r2 = 1 - ss_res / ss_tot if ss_tot > 0 else np.nan
+        rows.append((wl[c], -s, r2, int(m.sum())))
+    return pd.DataFrame(rows, columns=["wavelength_nm", "n_local", "r2_local", "npts"])
+
+
+def build_spectra_long(results, fit_lo, fit_hi, min_counts):
+    """Tidy long absorbance table with the raw signal + validity flags for auditing."""
+    frames = []
+    for r in results:
+        b, wl = r["b"], r["wl"]
+        df = pd.DataFrame({
+            "batch": b.label,
+            "wavelength_nm": wl,
+            "A_raw": r["A"],
+            "A_smoothed": r["A_sm"],
+            "in_fit_window": (wl >= fit_lo) & (wl <= fit_hi),
+        })
+        df["k"] = np.round(wl, 3)
+        if b.has_int:
+            idf = b.int_df.copy()
+            idf["transmittance"] = transmittance(idf)
+            idf["valid"] = validity_mask(idf, min_counts_above_dark=min_counts)
+            idf["k"] = np.round(idf["wl"].to_numpy(), 3)
+            idf = idf.drop_duplicates("k")
+            df = df.merge(
+                idf[["k", "dark", "ref", "sample", "transmittance", "valid"]],
+                on="k", how="left").rename(columns={
+                    "dark": "dark_counts", "ref": "ref_counts", "sample": "sample_counts"})
+        else:
+            for col in ["dark_counts", "ref_counts", "sample_counts", "transmittance", "valid"]:
+                df[col] = np.nan
+        frames.append(df.drop(columns="k"))
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def build_loglog_long(results):
+    """Per-point log-log fit data (fit window only) with residuals for QC."""
+    frames = []
+    for r in results:
+        f = r["fit"]
+        if f.npts >= 5:
+            frames.append(pd.DataFrame({
+                "batch": r["b"].label,
+                "wavelength_nm": 10 ** f.logx,
+                "log10_wl": f.logx,
+                "log10_A": f.logy,
+                "log10_A_fit": f.fit_logy,
+                "residual": f.logy - f.fit_logy,
+            }))
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def build_local_exponent_long(results, win_nm=60.0, stride=10):
+    frames = []
+    for r in results:
+        d = local_exponent(r["wl"], r["A_sm"], win_nm=win_nm, stride=stride)
+        if len(d):
+            d.insert(0, "batch", r["b"].label)
+            frames.append(d)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
 # ==========================================================================
 # UI
 # ==========================================================================
@@ -234,6 +323,9 @@ with st.sidebar:
         help="Fit the power law on the red side where it holds. "
              "Below ~480 nm the curve isn't a power law (Mie hump + noise).")
     ref_wl = st.number_input("Reference λ for A readout (nm)", 400, 1000, 600, step=10)
+    loc_win = st.slider("Local-exponent window (nm)", 20, 200, 60, step=10,
+                        help="Window for the rolling exponent export — shows where "
+                             "the power law actually holds.")
 
     st.subheader("Validity gate")
     min_counts = st.slider("Min counts above dark", 0, 1000, 150, step=10,
@@ -399,8 +491,62 @@ for r in results:
     })
 summary = pd.DataFrame(rows)
 st.dataframe(summary, use_container_width=True, hide_index=True)
-st.download_button("Download summary CSV", summary.to_csv(index=False),
-                   file_name="turbidity_qc_summary.csv", mime="text/csv")
+
+# ---------------------------------------------------------------- 5. exports
+st.header("5 · Exports")
+st.caption("Everything below is tidy long format (one row per point, `batch` column) "
+           "so you can stack batches and analyse in pandas/Excel to decide what to trust.")
+
+spectra_long = build_spectra_long(results, fit_lo, fit_hi, min_counts)
+loglog_long = build_loglog_long(results)
+local_long = build_local_exponent_long(results, win_nm=loc_win, stride=10)
+
+e1, e2 = st.columns(2)
+with e1:
+    st.download_button(
+        "⬇ Absorbance spectra (long)",
+        spectra_long.to_csv(index=False),
+        file_name="absorbance_spectra_long.csv", mime="text/csv",
+        help="wavelength, raw & smoothed A, dark/ref/sample counts, transmittance, "
+             "validity flag, in-fit-window flag — per point, per batch.")
+    st.download_button(
+        "⬇ Log-log fit points + residuals",
+        loglog_long.to_csv(index=False),
+        file_name="loglog_fit_points.csv", mime="text/csv",
+        help="The exact points the exponent fit used, with fitted value and residual "
+             "for each — inspect residual structure to judge fit quality.")
+with e2:
+    st.download_button(
+        "⬇ Summary (n, R², A@ref)",
+        summary.to_csv(index=False),
+        file_name="turbidity_qc_summary.csv", mime="text/csv")
+    st.download_button(
+        "⬇ Local exponent vs λ",
+        local_long.to_csv(index=False),
+        file_name="local_exponent_vs_wavelength.csv", mime="text/csv",
+        help="Rolling n(λ) and local R² — shows the band where the spectrum is a "
+             "clean power law versus where it breaks down.")
+
+with st.expander("Preview: local exponent n(λ)"):
+    if len(local_long):
+        figL = go.Figure()
+        for r in results:
+            sub = local_long[local_long["batch"] == r["b"].label]
+            figL.add_trace(go.Scatter(x=sub["wavelength_nm"], y=sub["n_local"],
+                                      name=r["b"].label, line=dict(color=r["b"].color, width=1.6)))
+        figL.add_hrect(y0=3.5, y1=4.0, fillcolor="#10b981", opacity=0.08, line_width=0,
+                       annotation_text="fine/Rayleigh", annotation_position="top left")
+        figL.add_hrect(y0=1.8, y1=2.2, fillcolor="#ef4444", opacity=0.08, line_width=0,
+                       annotation_text="aggregated/Mie", annotation_position="bottom left")
+        figL.add_vrect(x0=fit_lo, x1=fit_hi, fillcolor="#6366f1", opacity=0.06, line_width=0)
+        figL.update_layout(height=340, margin=dict(l=10, r=10, t=10, b=10),
+                           xaxis_title="Wavelength (nm)", yaxis_title="local n",
+                           yaxis=dict(range=[0, 5]),
+                           legend=dict(orientation="h", y=1.02, yanchor="bottom"))
+        st.plotly_chart(figL, use_container_width=True)
+        st.caption("Where n(λ) is flat and sits in a sensible band, the power law holds "
+                   "and the single fitted n is trustworthy. Swings/low local-R² mark "
+                   "regions to exclude from the fit window.")
 
 st.caption("Reminder: n is a relative dispersion ranking against your reference "
            "('golden') batch. Turbidity QC is necessary but not sufficient — pair "
