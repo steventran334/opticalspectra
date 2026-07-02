@@ -1,22 +1,24 @@
 """
-spectro_pipeline.py
--------------------
-Analysis backend for lipid-precursor turbidity QC spectra.
+spectro_app.py  —  single-file build
+------------------------------------
+Streamlit app for lipid-precursor turbidity QC spectra.
 
-Pure functions only (no Streamlit) so the logic can be unit-tested and reused.
+Run locally:
+    conda activate qus
+    pip install streamlit plotly scipy pandas numpy
+    streamlit run spectro_app.py
 
-Data contract (matches spectro.m CSV exports):
-  abs CSV : Wavelength_nm, Absorbance
-  int CSV : Wavelength_nm, Dark_counts, Reference_counts, Sample_counts
+Upload one or more abs CSVs and (optionally) their matching int CSVs.
+Files pair automatically by name (…_abs.csv  <->  …_int.csv).
 
-Core method (established with Steven):
-  - The signal is scattering-dominated turbidity, not molecular absorbance.
-  - Intensity plot = VALIDITY GATE only (is Sample above the dark floor?).
-  - Absorbance plot = the only place slope/shape are real sample physics.
-  - Metric = wavelength exponent n, slope of log(A) vs log(lambda),
-    fit on the red side (~500-800 nm) where the power law holds.
-  - Pipeline order: smooth FIRST, then normalize (normalize is for viewing;
-    n is scale-invariant so it doesn't change the number).
+Method:
+  1. Intensity plot  -> VALIDITY GATE (is Sample above the dark floor?)
+  2. Absorbance      -> raw + Savitzky-Golay smoothed, overlaid across batches
+  3. log(A) vs log(lambda) -> wavelength-exponent fit on the red side (500-800 nm)
+  4. Summary table   -> n, R^2, A@ref, valid window per batch
+Signal is scattering (turbidity), not molecular absorbance. Slope of
+log(A) vs log(lambda) is the dispersion fingerprint. Smooth FIRST, then
+normalize (normalize is for viewing only; n is scale-invariant).
 """
 
 from __future__ import annotations
@@ -26,37 +28,36 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
 from scipy.signal import savgol_filter
 
-
-# --------------------------------------------------------------------------
-# Loading & pairing
-# --------------------------------------------------------------------------
+# ==========================================================================
+# ANALYSIS  (formerly spectro_pipeline.py)
+# ==========================================================================
 
 def _clean_label(filename: str) -> str:
     """Derive a batch label from a filename by stripping abs/int tokens & ext."""
     stem = re.sub(r"\.csv$", "", filename, flags=re.I)
-    # remove abs/int tokens even when glued to underscores/digits (_-_abs, _abs, -abs)
-    # lookarounds treat only letters as adjacency, so '_' and digits don't block the match
+    # remove abs/int tokens even when glued to underscores/digits (_-_abs, _abs)
     stem = re.sub(r"(?i)(?<![a-z])(abs|absorbance|int|intensity)(?![a-z])", "", stem)
-    stem = re.sub(r"[-_ ]+$", "", stem)      # trailing separators
-    stem = re.sub(r"^[-_ ]+", "", stem)      # leading separators
+    stem = re.sub(r"[-_ ]+$", "", stem)
+    stem = re.sub(r"^[-_ ]+", "", stem)
     return stem if stem else filename
 
 
 def _pair_key(filename: str) -> str:
-    """Key used to match an abs file to its int file (label, lowercased)."""
     return _clean_label(filename).lower()
 
 
-def load_abs(file, filename: str) -> pd.DataFrame:
+def load_abs(file) -> pd.DataFrame:
     df = pd.read_csv(file)
     df.columns = [c.strip() for c in df.columns]
     df = df.rename(columns={df.columns[0]: "wl", df.columns[1]: "A"})
     return df[["wl", "A"]].dropna(subset=["wl"]).sort_values("wl").reset_index(drop=True)
 
 
-def load_int(file, filename: str) -> pd.DataFrame:
+def load_int(file) -> pd.DataFrame:
     df = pd.read_csv(file)
     df.columns = [c.strip() for c in df.columns]
     ren = {df.columns[0]: "wl", df.columns[1]: "dark",
@@ -65,15 +66,11 @@ def load_int(file, filename: str) -> pd.DataFrame:
     return df[["wl", "dark", "ref", "sample"]].dropna(subset=["wl"]).sort_values("wl").reset_index(drop=True)
 
 
-# --------------------------------------------------------------------------
-# Batch container
-# --------------------------------------------------------------------------
-
 @dataclass
 class Batch:
     label: str
-    abs_df: pd.DataFrame | None = None            # wl, A
-    int_df: pd.DataFrame | None = None            # wl, dark, ref, sample
+    abs_df: pd.DataFrame | None = None
+    int_df: pd.DataFrame | None = None
     color: str = "#3b82f6"
 
     @property
@@ -86,25 +83,17 @@ class Batch:
 
 
 def pair_batches(abs_files, int_files) -> list[Batch]:
-    """
-    abs_files / int_files: list of (file_obj, filename) tuples.
-    Pairs by cleaned label; abs is required, int is optional.
-    """
-    int_map = {_pair_key(fn): (f, fn) for f, fn in int_files}
+    """abs_files / int_files: list of (file_obj, filename). abs required, int optional."""
+    int_map = {_pair_key(fn): f for f, fn in int_files}
     batches: list[Batch] = []
     for f, fn in abs_files:
+        b = Batch(label=_clean_label(fn), abs_df=load_abs(f))
         key = _pair_key(fn)
-        b = Batch(label=_clean_label(fn), abs_df=load_abs(f, fn))
         if key in int_map:
-            i_f, i_fn = int_map[key]
-            b.int_df = load_int(i_f, i_fn)
+            b.int_df = load_int(int_map[key])
         batches.append(b)
     return batches
 
-
-# --------------------------------------------------------------------------
-# Smoothing (Savitzky-Golay, primary smoother)
-# --------------------------------------------------------------------------
 
 def sg_smooth(y: np.ndarray, window: int = 51, polyorder: int = 3) -> np.ndarray:
     y = np.asarray(y, float)
@@ -113,16 +102,11 @@ def sg_smooth(y: np.ndarray, window: int = 51, polyorder: int = 3) -> np.ndarray
     window = int(window)
     if window % 2 == 0:
         window += 1
-    window = max(polyorder + 2 + (1 - (polyorder) % 2), window)  # keep > polyorder
-    window = min(window, len(y) - (1 - len(y) % 2))              # not longer than data
+    window = min(window, len(y) - (1 - len(y) % 2))
     if window <= polyorder:
         return y
     return savgol_filter(y, window_length=window, polyorder=polyorder)
 
-
-# --------------------------------------------------------------------------
-# Validity gate (from the intensity plot)
-# --------------------------------------------------------------------------
 
 def transmittance(int_df: pd.DataFrame) -> np.ndarray:
     denom = (int_df["ref"] - int_df["dark"]).to_numpy()
@@ -130,15 +114,7 @@ def transmittance(int_df: pd.DataFrame) -> np.ndarray:
     return (int_df["sample"] - int_df["dark"]).to_numpy() / denom
 
 
-def validity_mask(int_df: pd.DataFrame,
-                  min_counts_above_dark: float = 150.0,
-                  sat_frac: float = 0.98) -> np.ndarray:
-    """
-    True where the absorbance is trustworthy:
-      - Sample sits comfortably above the dark floor (real photons), AND
-      - not saturating toward the reference level.
-    The blue photon-starved region and opaque samples fail the first test.
-    """
+def validity_mask(int_df, min_counts_above_dark=150.0, sat_frac=0.98) -> np.ndarray:
     signal = (int_df["sample"] - int_df["dark"]).to_numpy()
     ref_sig = (int_df["ref"] - int_df["dark"]).to_numpy()
     above_floor = signal >= min_counts_above_dark
@@ -146,26 +122,20 @@ def validity_mask(int_df: pd.DataFrame,
     return above_floor & not_sat
 
 
-def valid_window(int_df: pd.DataFrame, **kw) -> tuple[float, float] | None:
-    """Contiguous trustworthy wavelength band (largest run of valid points)."""
+def valid_window(int_df, **kw):
     m = validity_mask(int_df, **kw)
     wl = int_df["wl"].to_numpy()
     if not m.any():
         return None
-    # longest True run
     idx = np.where(m)[0]
     splits = np.split(idx, np.where(np.diff(idx) > 1)[0] + 1)
     best = max(splits, key=len)
     return float(wl[best[0]]), float(wl[best[-1]])
 
 
-# --------------------------------------------------------------------------
-# Wavelength-exponent fit  (n = -slope of log A vs log lambda)
-# --------------------------------------------------------------------------
-
 @dataclass
 class ExponentFit:
-    n: float = np.nan            # wavelength exponent (positive = decaying)
+    n: float = np.nan
     r2: float = np.nan
     lo: float = np.nan
     hi: float = np.nan
@@ -175,13 +145,8 @@ class ExponentFit:
     fit_logy: np.ndarray = field(default_factory=lambda: np.array([]))
 
 
-def fit_wavelength_exponent(wl: np.ndarray, A: np.ndarray,
-                            lo: float = 500.0, hi: float = 800.0) -> ExponentFit:
-    """
-    Fit log10(A) = c - n*log10(wl) on [lo, hi].
-    Requires A > 0 (scattering region). Returns n = |slope|, R^2, and the
-    log-log traces for plotting.
-    """
+def fit_wavelength_exponent(wl, A, lo=500.0, hi=800.0) -> ExponentFit:
+    """Fit log10(A) = c - n*log10(wl) on [lo, hi]; returns n=|slope|, R^2, log traces."""
     wl = np.asarray(wl, float)
     A = np.asarray(A, float)
     m = (wl >= lo) & (wl <= hi) & np.isfinite(A) & (A > 0)
@@ -198,20 +163,218 @@ def fit_wavelength_exponent(wl: np.ndarray, A: np.ndarray,
                        logx=lx, logy=ly, fit_logy=fit_ly)
 
 
-def absorbance_at(wl: np.ndarray, A: np.ndarray, target: float = 600.0) -> float:
-    """Absorbance at a reference wavelength (relative turbidity magnitude)."""
+def absorbance_at(wl, A, target=600.0) -> float:
     wl = np.asarray(wl, float)
     i = int(np.abs(wl - target).argmin())
     return float(A[i])
 
 
-# --------------------------------------------------------------------------
-# Viewing transforms (applied AFTER smoothing)
-# --------------------------------------------------------------------------
-
-def normalize_anchor(wl: np.ndarray, A: np.ndarray, anchor: float = 700.0) -> np.ndarray:
-    """Divide by value at an anchor wavelength so curves overlay for slope eyeballing."""
+def normalize_anchor(wl, A, anchor=700.0) -> np.ndarray:
     a0 = absorbance_at(wl, A, anchor)
     if a0 == 0 or not np.isfinite(a0):
         return A
     return np.asarray(A, float) / a0
+
+
+# ==========================================================================
+# UI
+# ==========================================================================
+
+st.set_page_config(page_title="Lipid Turbidity QC", layout="wide")
+
+PALETTE = ["#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#8b5cf6",
+           "#ec4899", "#14b8a6", "#f97316", "#6366f1", "#84cc16"]
+
+st.title("Lipid Precursor Turbidity QC")
+st.caption(
+    "Turbidity (scattering) spectroscopy for lipid dispersions. "
+    "Signal is light scattering, not molecular absorbance — the slope of "
+    "log(A) vs log(λ) is the dispersion fingerprint."
+)
+
+with st.sidebar:
+    st.header("Controls")
+
+    st.subheader("Smoothing (Savitzky–Golay)")
+    sg_window = st.slider("Window (points)", 5, 201, 51, step=2,
+                          help="~0.2 nm/point, so 51 pts ≈ 10 nm.")
+    sg_poly = st.slider("Polynomial order", 1, 5, 3)
+    show_raw = st.checkbox("Show raw (faint) behind smoothed", value=True)
+
+    st.subheader("Wavelength-exponent fit")
+    fit_lo, fit_hi = st.slider(
+        "Fit window (nm)", 350, 1000, (500, 800), step=10,
+        help="Fit the power law on the red side where it holds. "
+             "Below ~480 nm the curve isn't a power law (Mie hump + noise).")
+    ref_wl = st.number_input("Reference λ for A readout (nm)", 400, 1000, 600, step=10)
+
+    st.subheader("Validity gate")
+    min_counts = st.slider("Min counts above dark", 0, 1000, 150, step=10,
+                           help="Absorbance is only trustworthy where Sample "
+                                "sits this far above the dark floor.")
+    grey_invalid = st.checkbox("Grey out invalid regions", value=True)
+
+    st.subheader("View")
+    view = st.radio("Absorbance view", ["Raw", "Normalized (anchor)", "Log-log"],
+                    index=0)
+    anchor_wl = st.number_input("Normalize anchor λ (nm)", 400, 1000, 700, step=10,
+                                disabled=(view != "Normalized (anchor)"))
+
+c1, c2 = st.columns(2)
+with c1:
+    abs_uploads = st.file_uploader("Absorbance CSV(s)  —  Wavelength, Absorbance",
+                                   type="csv", accept_multiple_files=True, key="abs")
+with c2:
+    int_uploads = st.file_uploader("Intensity CSV(s)  —  Wavelength, Dark, Reference, Sample",
+                                   type="csv", accept_multiple_files=True, key="int")
+
+if not abs_uploads:
+    st.info("Upload at least one absorbance CSV to begin. "
+            "Matching intensity CSVs (same name with `int`) enable the validity gate.")
+    st.stop()
+
+abs_files = [(f, f.name) for f in abs_uploads]
+int_files = [(f, f.name) for f in (int_uploads or [])]
+batches = pair_batches(abs_files, int_files)
+for i, b in enumerate(batches):
+    b.color = PALETTE[i % len(PALETTE)]
+
+results = []
+for b in batches:
+    wl = b.abs_df["wl"].to_numpy()
+    A = b.abs_df["A"].to_numpy()
+    A_sm = sg_smooth(A, sg_window, sg_poly)
+    fit = fit_wavelength_exponent(wl, A_sm, fit_lo, fit_hi)
+    vw = valid_window(b.int_df, min_counts_above_dark=min_counts) if b.has_int else None
+    results.append(dict(b=b, wl=wl, A=A, A_sm=A_sm, fit=fit, vw=vw,
+                        Aref=absorbance_at(wl, A_sm, ref_wl)))
+
+# ---------------------------------------------------------------- 1. validity
+st.header("1 · Validity gate (intensity)")
+st.caption("Read the intensity plot only to check the Sample trace is above the "
+           "dark floor. Where Sample ≈ Dark, the absorbance there is noise.")
+
+for r in results:
+    b = r["b"]
+    with st.expander(f"{b.label}"
+                     + ("" if b.has_int else "  —  no intensity file paired"),
+                     expanded=(len(results) == 1)):
+        if not b.has_int:
+            st.warning("No matching intensity CSV — can't run the validity gate for "
+                       "this batch. Absorbance fit still runs, but trust it only in "
+                       "the red where signal is strong.")
+            continue
+        idf = b.int_df
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=idf["wl"], y=idf["ref"], name="Reference (I₀)",
+                                 line=dict(color="#dc2626", width=1)))
+        fig.add_trace(go.Scatter(x=idf["wl"], y=idf["sample"], name="Sample (I)",
+                                 line=dict(color="#111827", width=1.4)))
+        fig.add_trace(go.Scatter(x=idf["wl"], y=idf["dark"], name="Dark",
+                                 line=dict(color="#3b82f6", width=1, dash="dot")))
+        if r["vw"]:
+            fig.add_vrect(x0=r["vw"][0], x1=r["vw"][1], fillcolor="#10b981",
+                          opacity=0.08, line_width=0,
+                          annotation_text="valid window", annotation_position="top left")
+        fig.update_layout(height=320, margin=dict(l=10, r=10, t=10, b=10),
+                          xaxis_title="Wavelength (nm)", yaxis_title="Counts",
+                          legend=dict(orientation="h", y=1.02, yanchor="bottom"))
+        st.plotly_chart(fig, use_container_width=True)
+        if r["vw"]:
+            st.success(f"Trustworthy window: **{r['vw'][0]:.0f}–{r['vw'][1]:.0f} nm**")
+        else:
+            st.error("No trustworthy window — Sample never clears the dark floor. "
+                     "Too turbid: dilute and re-run.")
+
+# ---------------------------------------------------------------- 2. absorbance
+st.header("2 · Absorbance (turbidity)")
+st.caption("Raw + Savitzky–Golay smoothed, overlaid. Slope and shape here are real "
+           "sample physics (instrument response is divided out).")
+
+fig = go.Figure()
+for r in results:
+    b, wl = r["b"], r["wl"]
+    y_raw, y_sm = r["A"], r["A_sm"]
+
+    if view == "Normalized (anchor)":
+        y_sm = normalize_anchor(wl, y_sm, anchor_wl)
+        y_raw = normalize_anchor(wl, y_raw, anchor_wl)
+        ytitle = f"A / A({anchor_wl:.0f} nm)"
+    else:
+        ytitle = "Absorbance"
+
+    logaxes = (view == "Log-log")
+    xr = np.log10(wl) if logaxes else wl
+    ys = np.log10(np.clip(y_sm, 1e-6, None)) if logaxes else y_sm
+    yr = np.log10(np.clip(y_raw, 1e-6, None)) if logaxes else y_raw
+    if logaxes:
+        ytitle = "log₁₀ A"
+
+    if show_raw:
+        fig.add_trace(go.Scatter(x=xr, y=yr, name=f"{b.label} (raw)",
+                                 line=dict(color=b.color, width=0.7), opacity=0.35,
+                                 showlegend=False, hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=xr, y=ys, name=b.label,
+                             line=dict(color=b.color, width=2)))
+
+if view != "Log-log":
+    fig.add_vrect(x0=fit_lo, x1=fit_hi, line_width=0, fillcolor="#6366f1",
+                  opacity=0.06, annotation_text="fit window",
+                  annotation_position="top right")
+    if grey_invalid:
+        for r in results:
+            if r["vw"]:
+                lo, hi = r["b"].abs_df["wl"].min(), r["b"].abs_df["wl"].max()
+                fig.add_vrect(x0=lo, x1=r["vw"][0], line_width=0,
+                              fillcolor="#9ca3af", opacity=0.10)
+                fig.add_vrect(x0=r["vw"][1], x1=hi, line_width=0,
+                              fillcolor="#9ca3af", opacity=0.10)
+                break
+
+fig.update_layout(height=460, margin=dict(l=10, r=10, t=10, b=10),
+                  xaxis_title=("log₁₀ Wavelength" if view == "Log-log" else "Wavelength (nm)"),
+                  yaxis_title=ytitle,
+                  legend=dict(orientation="h", y=1.02, yanchor="bottom"))
+st.plotly_chart(fig, use_container_width=True)
+
+# ---------------------------------------------------------------- 3. fit
+st.header("3 · Wavelength-exponent fit")
+st.caption(f"log₁₀(A) vs log₁₀(λ) on {fit_lo}–{fit_hi} nm. Slope magnitude = n. "
+           "Steeper (n→4) = finer/well-dispersed; flatter (n→2) = larger/aggregated.")
+
+fig = go.Figure()
+for r in results:
+    fit, b = r["fit"], r["b"]
+    if fit.npts >= 5:
+        fig.add_trace(go.Scatter(x=fit.logx, y=fit.logy, mode="markers",
+                                 name=b.label, marker=dict(color=b.color, size=3),
+                                 opacity=0.5))
+        fig.add_trace(go.Scatter(x=fit.logx, y=fit.fit_logy, mode="lines",
+                                 name=f"{b.label}: n={fit.n:.2f}, R²={fit.r2:.3f}",
+                                 line=dict(color=b.color, width=2.5)))
+fig.update_layout(height=420, margin=dict(l=10, r=10, t=10, b=10),
+                  xaxis_title="log₁₀ Wavelength", yaxis_title="log₁₀ Absorbance",
+                  legend=dict(orientation="h", y=1.02, yanchor="bottom"))
+st.plotly_chart(fig, use_container_width=True)
+
+# ---------------------------------------------------------------- 4. summary
+st.header("4 · Summary")
+rows = []
+for r in results:
+    fit = r["fit"]
+    rows.append({
+        "Batch": r["b"].label,
+        "n (exponent)": round(fit.n, 2) if np.isfinite(fit.n) else None,
+        "R²": round(fit.r2, 3) if np.isfinite(fit.r2) else None,
+        f"A@{ref_wl:.0f}nm": round(r["Aref"], 3),
+        "Valid window (nm)": (f"{r['vw'][0]:.0f}–{r['vw'][1]:.0f}" if r["vw"] else "—"),
+        "Fit pts": fit.npts,
+    })
+summary = pd.DataFrame(rows)
+st.dataframe(summary, use_container_width=True, hide_index=True)
+st.download_button("Download summary CSV", summary.to_csv(index=False),
+                   file_name="turbidity_qc_summary.csv", mime="text/csv")
+
+st.caption("Reminder: n is a relative dispersion ranking against your reference "
+           "('golden') batch. Turbidity QC is necessary but not sufficient — pair "
+           "with DLS periodically as ground truth.")
