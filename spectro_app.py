@@ -54,7 +54,11 @@ def load_abs(file) -> pd.DataFrame:
     df = pd.read_csv(file)
     df.columns = [c.strip() for c in df.columns]
     df = df.rename(columns={df.columns[0]: "wl", df.columns[1]: "A"})
-    return df[["wl", "A"]].dropna(subset=["wl"]).sort_values("wl").reset_index(drop=True)
+    df = df[["wl", "A"]].copy()
+    df["A"] = pd.to_numeric(df["A"], errors="coerce")
+    # ±Inf (sample at the dark floor) -> NaN so smoothing/plotting stay finite-safe
+    df["A"] = df["A"].replace([np.inf, -np.inf], np.nan)
+    return df.dropna(subset=["wl"]).sort_values("wl").reset_index(drop=True)
 
 
 def load_int(file) -> pd.DataFrame:
@@ -96,16 +100,31 @@ def pair_batches(abs_files, int_files) -> list[Batch]:
 
 
 def sg_smooth(y: np.ndarray, window: int = 51, polyorder: int = 3) -> np.ndarray:
-    y = np.asarray(y, float)
-    if len(y) < 5:
+    y = np.asarray(y, float).copy()
+    y[~np.isfinite(y)] = np.nan          # coerce any ±inf to NaN
+    n = len(y)
+    if n < 5:
         return y
+    finite = np.isfinite(y)
+    if finite.sum() < 5:
+        return y                          # nothing to smooth
+    # savgol can't handle NaN -> interpolate gaps on a finite copy, smooth, then
+    # restore NaN where there was no real data so invalid regions show as gaps
+    y_work = y.copy()
+    if not finite.all():
+        idx = np.arange(n)
+        y_work[~finite] = np.interp(idx[~finite], idx[finite], y[finite])
     window = int(window)
     if window % 2 == 0:
         window += 1
-    window = min(window, len(y) - (1 - len(y) % 2))
+    window = min(window, n - (1 - n % 2))
     if window <= polyorder:
-        return y
-    return savgol_filter(y, window_length=window, polyorder=polyorder)
+        out = y_work
+    else:
+        out = savgol_filter(y_work, window_length=window, polyorder=polyorder)
+    out = np.asarray(out, float)
+    out[~finite] = np.nan
+    return out
 
 
 def transmittance(int_df: pd.DataFrame) -> np.ndarray:
@@ -165,8 +184,16 @@ def fit_wavelength_exponent(wl, A, lo=500.0, hi=800.0) -> ExponentFit:
 
 def absorbance_at(wl, A, target=600.0) -> float:
     wl = np.asarray(wl, float)
+    A = np.asarray(A, float)
     i = int(np.abs(wl - target).argmin())
-    return float(A[i])
+    if np.isfinite(A[i]):
+        return float(A[i])
+    # nearest finite sample if the exact target landed on a gap
+    finite = np.where(np.isfinite(A))[0]
+    if finite.size == 0:
+        return float("nan")
+    j = finite[np.abs(finite - i).argmin()]
+    return float(A[j])
 
 
 def normalize_anchor(wl, A, anchor=700.0) -> np.ndarray:
